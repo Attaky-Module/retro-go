@@ -1,0 +1,152 @@
+diff --git a/components/retro-go/rg_input.c b/components/retro-go/rg_input.c
+index a7d2dae..74dbfc2 100644
+--- a/components/retro-go/rg_input.c
++++ b/components/retro-go/rg_input.c
+@@ -47,6 +47,15 @@ static rg_battery_t battery_state = {0};
+     for (size_t i = 0; i < RG_COUNT(keymap); ++i) \
+         gamepad_mapped |= keymap[i].key;          \
+ 
++/* ATK-RetroSeries-V1: gamepad input mapping and battery (fuel-gauge driver 3)
++ * support added by Attaky, 2025-2026. Licensed under GPL-2.0. */
++#if defined(RG_TARGET_ATK_RETROSERIES_V1_KEYMAP)
++#define  bitClear(value, bit)   ((value) &= ~(1UL << (bit)))
++#define  bitRead(value, bit)   (((value) >> (bit)) & 0x01) 
++#define  bitClear_2(value, bit)   ((value) &= ~(bit)) 
++#endif
++
++
+ #ifdef ESP_PLATFORM
+ static inline int adc_get_raw(adc_unit_t unit, adc_channel_t channel)
+ {
+@@ -69,6 +78,7 @@ static inline int adc_get_raw(adc_unit_t unit, adc_channel_t channel)
+ bool rg_input_read_battery_raw(rg_battery_t *out)
+ {
+     uint32_t raw_value = 0;
++	uint32_t raw_soc_value = 0;
+     bool present = true;
+     bool charging = false;
+ 
+@@ -81,6 +91,25 @@ bool rg_input_read_battery_raw(rg_battery_t *out)
+         raw_value += esp_adc_cal_raw_to_voltage(value, &adc_chars);
+     }
+     raw_value /= 4;
++
++#elif RG_BATTERY_DRIVER == 3 /* I2C */
++    uint8_t data[5];
++    if (!rg_i2c_read(0x36, 0x02, &data[0], 2))
++        return false;
++	else{
++
++	}
++    if (!rg_i2c_read(0x36, 0x04, &data[2], 2))
++        return false;
++	else{
++
++	}
++	raw_value = (data[0]<<8) + data[1];
++	raw_soc_value = (data[2]<<8) + data[3];
++	raw_soc_value = raw_soc_value /256;
++	raw_soc_value = raw_soc_value > 100?100:raw_soc_value;
++
++   // charging = 0;
+ #elif RG_BATTERY_DRIVER == 2 /* I2C */
+     uint8_t data[5];
+     if (!rg_i2c_read(0x20, -1, &data, 5))
+@@ -91,11 +120,15 @@ bool rg_input_read_battery_raw(rg_battery_t *out)
+     return false;
+ #endif
+ 
++#if RG_BATTERY_DRIVER != 3
++    raw_soc_value = raw_value; /* non-fuel-gauge drivers derive percent from raw_value */
++#endif
++
+     if (!out)
+         return true;
+ 
+     *out = (rg_battery_t){
+-        .level = RG_MAX(0.f, RG_MIN(100.f, RG_BATTERY_CALC_PERCENT(raw_value))),
++        .level = RG_MAX(0.f, RG_MIN(100.f, RG_BATTERY_CALC_PERCENT(raw_soc_value))),
+         .volts = RG_BATTERY_CALC_VOLTAGE(raw_value),
+         .present = present,
+         .charging = charging,
+@@ -130,6 +163,59 @@ bool rg_input_read_gamepad_raw(uint32_t *out)
+     uint32_t buttons = 0;
+ #if defined(RG_TARGET_QTPY_GAMER) || defined(RG_TARGET_BYTEBOI_REV1)
+     buttons = ~(rg_i2c_gpio_read_port(0) | rg_i2c_gpio_read_port(1) << 8);
++
++
++#elif defined(RG_TARGET_ATK_RETROSERIES_V1)
++		
++
++	uint8_t button_left = 0xff;
++	uint8_t button_right = 0xff;
++	uint8_t button_aw9523 = 0xff;
++	uint8_t button_boot=0x1;
++	uint16_t button=0xff;
++	uint8_t data[2];
++	if (rg_i2c_read(0x22, 0x0, data, 2)){
++		button_left = data[0];
++		
++	}
++	if (rg_i2c_read(0x26, 0x0, data, 2)){
++		button_right = data[0];
++	}
++	button = ((button_left << 8) | button_right);
++	
++	button_boot = gpio_get_level(KEY_OPTION);
++	if(button_boot == 0x0){
++		bitClear(button, 6);
++	}
++	if(rg_i2c_read( AW9523_I2C_ADDR,0x00, &button_aw9523, sizeof(button_aw9523))){
++		if(!bitRead(button_aw9523,0)){
++			bitClear(button, 10);
++		}
++		if(!bitRead(button_aw9523,1)){
++			bitClear(button, 11);
++		}
++		if(!bitRead(button_aw9523,2)){
++			bitClear(button, 3);
++		}
++		if(!bitRead(button_aw9523,3)){
++			bitClear(button, 12);
++		}
++		if(!bitRead(button_aw9523,4)){
++			bitClear(button, 13);
++		}
++		if(!bitRead(button_aw9523,5)){
++			bitClear(button, 14);
++		}
++		if(!bitRead(button_aw9523,6)){
++			bitClear(button, 1);
++		}
++		if(!bitRead(button_aw9523,7)){
++			//bitClear(button, 9);
++		}
++	}
++
++	buttons = ~button;
++
+ #else
+     uint8_t data[5];
+     if (rg_i2c_read(0x20, -1, &data, 5))
+@@ -280,6 +366,20 @@ void rg_input_init(void)
+ #if defined(RG_GAMEPAD_I2C_MAP)
+     RG_LOGI("Initializing I2C gamepad driver...");
+     rg_i2c_init();
++#if defined(RG_TARGET_ATK_RETROSERIES_V1)
++	uint8_t addr = AW9523_I2C_ADDR;
++	int reg = 0x12; 
++	size_t write_data = 0xff;
++	size_t write_len = 1;
++	rg_i2c_write(addr,reg, &write_data,write_len);
++	reg = 0x13; 
++
++	rg_i2c_write(addr,reg, &write_data,write_len);
++	reg = 0x04; 
++	write_data = 0xff;
++	rg_i2c_write(addr,reg, &write_data,write_len);
++	gpio_set_direction(KEY_OPTION, GPIO_MODE_INPUT);
++#endif
+ #if defined(RG_TARGET_QTPY_GAMER) || defined(RG_TARGET_BYTEBOI_REV1)
+     rg_i2c_gpio_init();
+ #endif

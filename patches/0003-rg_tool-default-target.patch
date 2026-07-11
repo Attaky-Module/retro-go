@@ -1,0 +1,14 @@
+diff --git a/rg_tool.py b/rg_tool.py
+index fdb82cb..3447ff6 100755
+--- a/rg_tool.py
++++ b/rg_tool.py
+@@ -12,7 +12,8 @@ IDF_PATH = os.getenv("IDF_PATH")
+ if not IDF_PATH:
+     exit("IDF_PATH is not defined. Are you running inside esp-idf environment?")
+ 
+-TARGETS = ["odroid-go"] # We just need to specify the default, the others are discovered below
++# Default build target set to ATK-RetroSeries-V1 by Attaky, 2025-2026 (GPL-2.0).
++TARGETS = ["ATK-RetroSeries-V1"] # We just need to specify the default, the others are discovered below
+ for t in glob.glob("components/retro-go/targets/*/config.h"):
+     TARGETS.append(os.path.basename(os.path.dirname(t)))
+ 

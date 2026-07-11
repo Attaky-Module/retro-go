@@ -1,0 +1,14 @@
+diff --git a/components/retro-go/config.h b/components/retro-go/config.h
+index 07bc5f9..9518ccb 100644
+--- a/components/retro-go/config.h
++++ b/components/retro-go/config.h
+@@ -24,6 +24,9 @@
+ #include "targets/byteboi-rev1/config.h"
+ #elif defined(RG_TARGET_RACHEL_ESP32)
+ #include "targets/rachel-esp32/config.h"
++/* ATK-RetroSeries-V1 target registration added by Attaky, 2025-2026 (GPL-2.0). */
++#elif defined(RG_TARGET_ATK_RETROSERIES_V1)
++#include "targets/ATK-RetroSeries-V1/config.h"
+ #else
+ #warning "No target defined. Defaulting to ODROID-GO."
+ #include "targets/odroid-go/config.h"
