@@ -73,9 +73,12 @@
 #define KEY_OPTION                 GPIO_NUM_38
 
 // Battery
+// The I2C fuel-gauge chain in rg_input.c normalizes every supported gauge
+// (MAX17048 / INA226 / INA219) to millivolts + percent before the macros run:
+// raw_value = millivolts, raw_soc_value = percent.
 #define RG_BATTERY_DRIVER           3
 #define RG_BATTERY_CALC_PERCENT(raw) (raw)
-#define RG_BATTERY_CALC_VOLTAGE(raw) ((float)(((double)raw * 0.000078125)))
+#define RG_BATTERY_CALC_VOLTAGE(raw) ((raw) * 0.001f)
 
 // I2C BUS
 #define RG_I2C_DRIVER               0   // 0 = AW9523, 1 = PCA9539

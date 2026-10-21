@@ -78,7 +78,7 @@ cd upstream && ./rg_tool.py --target ATK-RetroSeries-V1 build
 | `overlay/` | The `ATK-RetroSeries-V1` target at its real tree paths — adapted from Retro-Go's target templates, with Attaky's hardware config |
 | `patches/` | Small patches to four upstream framework files (target registration, input map, default target, device list) |
 | `build.sh` | Fetches upstream, applies the overlay, builds |
-| `VERSION` | `1.44-A001` (upstream 1.44 + Attaky revision A001) |
+| `VERSION` | `1.44-A002` (upstream 1.44 + Attaky revision A002) |
 
 ## License
 

@@ -1,13 +1,171 @@
 diff --git a/components/retro-go/rg_input.c b/components/retro-go/rg_input.c
-index a7d2dae..74dbfc2 100644
+index a7d2dae3..7cc5d829 100644
 --- a/components/retro-go/rg_input.c
 +++ b/components/retro-go/rg_input.c
-@@ -47,6 +47,15 @@ static rg_battery_t battery_state = {0};
+@@ -20,6 +20,159 @@
+ static esp_adc_cal_characteristics_t adc_chars;
+ #endif
+ 
++/* ATK-RetroSeries-V1: gamepad input mapping and battery support (I2C fuel-gauge
++ * chain, driver 3) added by Attaky, 2025-2026. Licensed under GPL-2.0. */
++#if RG_BATTERY_DRIVER == 3
++// Three-chip fuel-gauge chain, fleet-frozen order — do NOT reorder:
++//   1. MAX17048 (Power_Standard-Cell 1.0): VERSION reg sanity (0x08 rejects
++//      0x0000/0xFFFF — no live chip answers with those).
++//   2. INA226 (18650 Cell 1.0): die-ID reg 0xFF must read 0x2260. Read-only,
++//      so a non-INA226 device sharing the address just fails the compare.
++//   3. INA219 (Standard Cell 1.1): CONFIG write/verify of 0x019F — bit 14
++//      always reads back 0 on a real INA219, so not 0x419F. Only reached
++//      when the die-ID probe found no INA226 at that address; an unrelated
++//      device NACKs the write.
++// Bare address acks cannot replace the identity probes: the INA parts'
++// address ranges overlap (0x40/0x44/0x45) and their bus-voltage math differs
++// 8x, so a mis-claimed chip would read 8x high/low. Sticky once found; while
++// absent, re-probe every 30 s (a power module may be stacked after boot).
++// Readings are normalized here to millivolts + percent; the target CALC
++// macros only convert units into the rg_battery_t fields.
++enum
++{
++    GAUGE_NONE = 0,
++    GAUGE_MAX17048,
++    GAUGE_INA226,
++    GAUGE_INA219,
++};
++static const uint8_t gauge_ina226_addrs[] = {0x40, 0x44, 0x45};
++static const uint8_t gauge_ina219_addrs[] = {0x44, 0x40, 0x45};
++static const int64_t gauge_reprobe_delay_us = 30LL * 1000000;
++static int gauge_kind = GAUGE_NONE;
++static uint8_t gauge_addr = 0;
++static bool gauge_probed = false;
++static int64_t gauge_last_probe_us = 0;
++static uint16_t gauge_last_good_mv = 0;
++static uint32_t gauge_last_good_percent = 0;
++
++static bool gauge_read_reg16(uint8_t addr, uint8_t reg, uint16_t *out)
++{
++    uint8_t buf[2];
++    if (!rg_i2c_read(addr, reg, buf, 2))
++        return false;
++    *out = (uint16_t)((buf[0] << 8) | buf[1]);
++    return true;
++}
++
++static bool gauge_write_reg16(uint8_t addr, uint8_t reg, uint16_t value)
++{
++    uint8_t buf[2] = {(uint8_t)(value >> 8), (uint8_t)(value & 0xFF)};
++    return rg_i2c_write(addr, reg, buf, 2);
++}
++
++static bool gauge_probe_max17048(void)
++{
++    uint16_t version = 0;
++    if (!gauge_read_reg16(0x36, 0x08, &version))
++        return false;
++    if (version == 0x0000 || version == 0xFFFF)
++        return false;
++    gauge_addr = 0x36;
++    return true;
++}
++
++static bool gauge_probe_ina226(uint8_t addr)
++{
++    uint16_t die_id = 0;
++    if (!gauge_read_reg16(addr, 0xFF, &die_id) || die_id != 0x2260)
++        return false;
++    gauge_addr = addr;
++    return true;
++}
++
++static bool gauge_probe_ina219(uint8_t addr)
++{
++    uint16_t config = 0;
++    if (!gauge_write_reg16(addr, 0x00, 0x019F))
++        return false;
++    if (!gauge_read_reg16(addr, 0x00, &config) || config != 0x019F)
++        return false;
++    gauge_addr = addr;
++    return true;
++}
++
++static void gauge_probe(void)
++{
++    if (gauge_probed && gauge_kind != GAUGE_NONE)
++        return;
++    int64_t now = rg_system_timer();
++    if (gauge_probed && now - gauge_last_probe_us < gauge_reprobe_delay_us)
++        return;
++    gauge_last_probe_us = now;
++    gauge_probed = true;
++    gauge_kind = GAUGE_NONE;
++    gauge_addr = 0;
++
++    if (gauge_probe_max17048())
++    {
++        gauge_kind = GAUGE_MAX17048;
++    }
++    else
++    {
++        for (size_t i = 0; i < RG_COUNT(gauge_ina226_addrs); ++i)
++        {
++            if (gauge_probe_ina226(gauge_ina226_addrs[i]))
++            {
++                gauge_kind = GAUGE_INA226;
++                break;
++            }
++        }
++        if (gauge_kind == GAUGE_NONE)
++        {
++            for (size_t i = 0; i < RG_COUNT(gauge_ina219_addrs); ++i)
++            {
++                if (gauge_probe_ina219(gauge_ina219_addrs[i]))
++                {
++                    gauge_kind = GAUGE_INA219;
++                    break;
++                }
++            }
++        }
++    }
++
++    if (gauge_kind != GAUGE_NONE)
++    {
++        const char *name = (gauge_kind == GAUGE_MAX17048) ? "MAX17048" : (gauge_kind == GAUGE_INA226) ? "INA226" : "INA219";
++        RG_LOGI("battery gauge: %s @ 0x%02X", name, gauge_addr);
++    }
++}
++
++// Approximate a single Li-ion cell state-of-charge from its open-circuit
++// voltage. The INA parts have no fuel gauge, so this is a voltage-only
++// estimate. Piecewise-linear fit of a typical 4.2 V-peak cell OCV table;
++// under load the real voltage sags so the estimate is conservative.
++static uint32_t gauge_liion_percent(uint16_t millivolts)
++{
++    float v = millivolts / 1000.f;
++    float percent;
++    if (v >= 4.20f)
++        percent = 100.f;
++    else if (v <= 3.00f)
++        percent = 0.f;
++    else if (v >= 3.90f)
++        percent = 70.f + (v - 3.90f) / (4.20f - 3.90f) * 30.f;
++    else if (v >= 3.70f)
++        percent = 40.f + (v - 3.70f) / (3.90f - 3.70f) * 30.f;
++    else if (v >= 3.50f)
++        percent = 15.f + (v - 3.50f) / (3.70f - 3.50f) * 25.f;
++    else if (v >= 3.30f)
++        percent = 3.f + (v - 3.30f) / (3.50f - 3.30f) * 12.f;
++    else
++        percent = (v - 3.00f) / (3.30f - 3.00f) * 3.f;
++    return (uint32_t)(percent + 0.5f);
++}
++#endif
++
+ #ifdef RG_GAMEPAD_ADC_MAP
+ static rg_keymap_adc_t keymap_adc[] = RG_GAMEPAD_ADC_MAP;
+ #endif
+@@ -47,6 +200,13 @@ static rg_battery_t battery_state = {0};
      for (size_t i = 0; i < RG_COUNT(keymap); ++i) \
          gamepad_mapped |= keymap[i].key;          \
  
-+/* ATK-RetroSeries-V1: gamepad input mapping and battery (fuel-gauge driver 3)
-+ * support added by Attaky, 2025-2026. Licensed under GPL-2.0. */
 +#if defined(RG_TARGET_ATK_RETROSERIES_V1_KEYMAP)
 +#define  bitClear(value, bit)   ((value) &= ~(1UL << (bit)))
 +#define  bitRead(value, bit)   (((value) >> (bit)) & 0x01) 
@@ -18,7 +176,7 @@ index a7d2dae..74dbfc2 100644
  #ifdef ESP_PLATFORM
  static inline int adc_get_raw(adc_unit_t unit, adc_channel_t channel)
  {
-@@ -69,6 +78,7 @@ static inline int adc_get_raw(adc_unit_t unit, adc_channel_t channel)
+@@ -69,6 +229,7 @@ static inline int adc_get_raw(adc_unit_t unit, adc_channel_t channel)
  bool rg_input_read_battery_raw(rg_battery_t *out)
  {
      uint32_t raw_value = 0;
@@ -26,33 +184,81 @@ index a7d2dae..74dbfc2 100644
      bool present = true;
      bool charging = false;
  
-@@ -81,6 +91,25 @@ bool rg_input_read_battery_raw(rg_battery_t *out)
+@@ -81,6 +242,73 @@ bool rg_input_read_battery_raw(rg_battery_t *out)
          raw_value += esp_adc_cal_raw_to_voltage(value, &adc_chars);
      }
      raw_value /= 4;
 +
-+#elif RG_BATTERY_DRIVER == 3 /* I2C */
-+    uint8_t data[5];
-+    if (!rg_i2c_read(0x36, 0x02, &data[0], 2))
++#elif RG_BATTERY_DRIVER == 3 /* I2C fuel-gauge chain */
++    gauge_probe();
++    if (gauge_kind == GAUGE_NONE)
 +        return false;
-+	else{
 +
-+	}
-+    if (!rg_i2c_read(0x36, 0x04, &data[2], 2))
++    // Per-chip bus-voltage math:
++    //   MAX17048 VCELL 0x02: 78.125 uV/LSB -> raw * 5 / 64 mV.
++    //   INA226   bus   0x02: full 16-bit unsigned, 1.25 mV/LSB, no field shift.
++    //   INA219   bus   0x02: 13-bit field [15:3], 4 mV/LSB (masking without
++    //                        the shift inflates the reading 8x).
++    // Accept the plausible pack range only; on a failed or implausible read
++    // keep the last good values (better a stale icon than a flickering one).
++    uint16_t gauge_raw = 0;
++    bool gauge_ok = gauge_read_reg16(gauge_addr, 0x02, &gauge_raw);
++    if (gauge_ok)
++    {
++        switch (gauge_kind)
++        {
++            case GAUGE_MAX17048:
++                raw_value = ((uint32_t)gauge_raw * 5) / 64;
++                break;
++            case GAUGE_INA226:
++                raw_value = ((uint32_t)gauge_raw * 5) / 4;
++                break;
++            case GAUGE_INA219:
++                raw_value = ((uint32_t)((gauge_raw & 0xFFF8) >> 3)) * 4;
++                break;
++            default:
++                gauge_ok = false;
++                break;
++        }
++        gauge_ok = gauge_ok && raw_value >= 1000 && raw_value <= 5500;
++    }
++
++    if (gauge_ok)
++    {
++        gauge_last_good_mv = raw_value;
++        if (gauge_kind == GAUGE_MAX17048)
++        {
++            uint16_t soc_raw = 0;
++            if (gauge_read_reg16(gauge_addr, 0x04, &soc_raw))
++            {
++                raw_soc_value = soc_raw / 256;
++                raw_soc_value = raw_soc_value > 100 ? 100 : raw_soc_value;
++                gauge_last_good_percent = raw_soc_value;
++            }
++            else
++            {
++                raw_soc_value = gauge_last_good_percent;
++            }
++        }
++        else
++        {
++            raw_soc_value = gauge_liion_percent(gauge_last_good_mv);
++            gauge_last_good_percent = raw_soc_value;
++        }
++    }
++    else if (gauge_last_good_mv != 0)
++    {
++        raw_value = gauge_last_good_mv;
++        raw_soc_value = gauge_last_good_percent;
++    }
++    else
++    {
 +        return false;
-+	else{
-+
-+	}
-+	raw_value = (data[0]<<8) + data[1];
-+	raw_soc_value = (data[2]<<8) + data[3];
-+	raw_soc_value = raw_soc_value /256;
-+	raw_soc_value = raw_soc_value > 100?100:raw_soc_value;
-+
-+   // charging = 0;
++    }
  #elif RG_BATTERY_DRIVER == 2 /* I2C */
      uint8_t data[5];
      if (!rg_i2c_read(0x20, -1, &data, 5))
-@@ -91,11 +120,15 @@ bool rg_input_read_battery_raw(rg_battery_t *out)
+@@ -91,11 +319,15 @@ bool rg_input_read_battery_raw(rg_battery_t *out)
      return false;
  #endif
  
@@ -69,7 +275,7 @@ index a7d2dae..74dbfc2 100644
          .volts = RG_BATTERY_CALC_VOLTAGE(raw_value),
          .present = present,
          .charging = charging,
-@@ -130,6 +163,59 @@ bool rg_input_read_gamepad_raw(uint32_t *out)
+@@ -130,6 +362,59 @@ bool rg_input_read_gamepad_raw(uint32_t *out)
      uint32_t buttons = 0;
  #if defined(RG_TARGET_QTPY_GAMER) || defined(RG_TARGET_BYTEBOI_REV1)
      buttons = ~(rg_i2c_gpio_read_port(0) | rg_i2c_gpio_read_port(1) << 8);
@@ -129,7 +335,7 @@ index a7d2dae..74dbfc2 100644
  #else
      uint8_t data[5];
      if (rg_i2c_read(0x20, -1, &data, 5))
-@@ -280,6 +366,20 @@ void rg_input_init(void)
+@@ -280,6 +565,20 @@ void rg_input_init(void)
  #if defined(RG_GAMEPAD_I2C_MAP)
      RG_LOGI("Initializing I2C gamepad driver...");
      rg_i2c_init();
